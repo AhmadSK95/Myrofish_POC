@@ -1,7 +1,7 @@
 """FishTank — Myrofish-style multi-agent swarm sentiment forecaster for stocks.
 
 Streamlit UI: enter a ticker, watch 50 AI trader personas debate it, see
-emergent consensus.
+emergent consensus. Supports Anthropic (claude-haiku-4-5) or NVIDIA NIM.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 from data import fetch_snapshot
 from personas import PERSONAS
-from simulator import run_swarm
+from simulator import run_swarm, NVIDIA_DEFAULT_MODEL
 
 
 load_dotenv()
@@ -32,24 +32,67 @@ st.set_page_config(
 st.title("🐟 FishTank")
 st.caption(
     "Myrofish-style multi-agent swarm sentiment forecaster. "
-    "Drop a ticker in the tank, watch 50 AI trader personas react, "
-    "debate, and converge."
+    "Drop a ticker in the tank, watch 50 AI trader personas react, debate, "
+    "and converge."
 )
 
 
 # --- SIDEBAR ---
 with st.sidebar:
     st.header("Configuration")
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        api_key = st.text_input(
-            "ANTHROPIC_API_KEY",
-            type="password",
-            help="Set in .env or paste here. Not stored.",
-        )
-    else:
-        st.success("API key loaded from environment.")
 
+    env_anthropic = os.environ.get("ANTHROPIC_API_KEY", "")
+    env_nvidia = os.environ.get("NVIDIA_API_KEY", "")
+
+    default_provider = "Anthropic" if env_anthropic else (
+        "NVIDIA NIM" if env_nvidia else "Anthropic"
+    )
+
+    provider_choice = st.radio(
+        "LLM Provider",
+        ["Anthropic", "NVIDIA NIM"],
+        index=0 if default_provider == "Anthropic" else 1,
+        horizontal=True,
+        help="Anthropic uses claude-haiku-4-5. NVIDIA NIM uses an open model via NVIDIA's OpenAI-compatible API.",
+    )
+
+    nvidia_model = NVIDIA_DEFAULT_MODEL
+
+    if provider_choice == "Anthropic":
+        provider = "anthropic"
+        if env_anthropic:
+            st.success("Anthropic key loaded from environment.")
+            api_key = env_anthropic
+        else:
+            api_key = st.text_input(
+                "ANTHROPIC_API_KEY",
+                type="password",
+                help="Set in .env or paste here. Not stored.",
+            )
+    else:
+        provider = "nvidia"
+        if env_nvidia:
+            st.success("NVIDIA key loaded from environment.")
+            api_key = env_nvidia
+        else:
+            api_key = st.text_input(
+                "NVIDIA_API_KEY",
+                type="password",
+                help="Get a free key at build.nvidia.com. Not stored.",
+            )
+        nvidia_model = st.selectbox(
+            "NIM Model",
+            [
+                "meta/llama-3.3-70b-instruct",
+                "meta/llama-3.1-70b-instruct",
+                "nvidia/llama-3.1-nemotron-70b-instruct",
+                "mistralai/mixtral-8x22b-instruct-v0.1",
+            ],
+            index=0,
+            help="Models available on the NVIDIA NIM free tier.",
+        )
+
+    st.markdown("---")
     agents_per_persona = st.slider(
         "Agents per persona",
         min_value=1,
@@ -82,7 +125,10 @@ with col_btn:
 # --- RUN ---
 if run:
     if not api_key:
-        st.error("Need an ANTHROPIC_API_KEY. Set one in .env or in the sidebar.")
+        st.error(
+            f"Need a {provider_choice} API key. "
+            "Set it in .env or paste it in the sidebar."
+        )
         st.stop()
     if not ticker:
         st.error("Enter a ticker symbol.")
@@ -110,7 +156,9 @@ if run:
             for h in snap.headlines[:6]:
                 st.markdown(f"- **{h['title']}** — *{h.get('publisher', '?')}*")
         else:
-            st.caption("(no recent headlines available — agents will react to price only)")
+            st.caption(
+                "(no recent headlines available — agents will react to price only)"
+            )
 
     # --- Run the swarm ---
     progress = st.progress(0.0)
@@ -123,9 +171,11 @@ if run:
     try:
         result = asyncio.run(
             run_swarm(
-                snap,
-                agents_per_persona=agents_per_persona,
+                snapshot=snap,
+                provider=provider,  # type: ignore[arg-type]
                 api_key=api_key,
+                agents_per_persona=agents_per_persona,
+                nvidia_model=nvidia_model,
                 progress_cb=cb,
             )
         )
@@ -134,7 +184,10 @@ if run:
         st.stop()
 
     progress.progress(1.0)
-    status.markdown(f"**Swarm done — {result['total_agents']} agents, 2 rounds.**")
+    status.markdown(
+        f"**Swarm done — {result['total_agents']} agents, 2 rounds, "
+        f"`{result['provider']}/{result['model']}`.**"
+    )
 
     # --- AGGREGATE ---
     st.markdown("---")
@@ -165,8 +218,7 @@ if run:
         f"border-left:6px solid {color};'>"
         f"<h2 style='color:{color}; margin:0;'>{verdict}</h2>"
         f"<p style='margin:6px 0 0 0; color:#444;'>"
-        f"Conviction-weighted score: <b>{score:+.2f}</b> "
-        f"(range −10 to +10)</p>"
+        f"Conviction-weighted score: <b>{score:+.2f}</b> (range −10 to +10)</p>"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -186,7 +238,6 @@ if run:
         st.progress(r2["neutral_pct"] / 100, text=f"⚪ Neutral: {r2['neutral_pct']:.0f}%")
         st.progress(r2["bearish_pct"] / 100, text=f"🔴 Bearish: {r2['bearish_pct']:.0f}%")
 
-    # Detect movement
     shift = r2["bullish_pct"] - r1["bullish_pct"]
     if abs(shift) >= 8:
         direction = "more bullish" if shift > 0 else "more bearish"
@@ -199,7 +250,6 @@ if run:
     st.markdown("---")
     st.subheader("🐠 Agent Takes (Round 2 — final positions)")
 
-    # Group by persona
     by_persona = defaultdict(list)
     for t in result["round2"]:
         by_persona[t["persona_name"]].append(t)
@@ -213,9 +263,7 @@ if run:
         bear = sum(1 for t in takes if t["sentiment"] == "bearish")
         neut = sum(1 for t in takes if t["sentiment"] == "neutral")
         avg_conv = sum(t["conviction"] for t in takes) / len(takes)
-        header = (
-            f"**{name}** — 🟢{bull} ⚪{neut} 🔴{bear} (avg conviction {avg_conv:.1f})"
-        )
+        header = f"**{name}** — 🟢{bull} ⚪{neut} 🔴{bear} (avg conviction {avg_conv:.1f})"
         with st.expander(header, expanded=False):
             for t in takes:
                 emoji = {"bullish": "🟢", "bearish": "🔴", "neutral": "⚪"}[t["sentiment"]]
@@ -224,20 +272,20 @@ if run:
                     f"\"{t['reasoning']}\""
                 )
 
-    # --- RAW DATA ---
     with st.expander("Raw simulation data (JSON)", expanded=False):
         st.json(result)
 
 else:
     st.info(
-        "👆 Enter a ticker and drop it in the tank. "
-        "Takes ~30-60 seconds for 50 agents × 2 rounds with parallel Haiku calls."
+        "👆 Pick a provider in the sidebar, enter a ticker, and drop it in the tank. "
+        "Takes ~30–60 seconds for 50 agents × 2 rounds with parallel calls."
     )
     st.markdown(
-        "**How it works.** Inspired by Myrofish, this POC spawns "
-        f"`{len(PERSONAS)} personas × N agents` AI traders, each calling "
-        "`claude-haiku-4-5` in parallel. Round 1: independent reactions to live "
-        "price + news. Round 2: each agent sees 3 neighbors' takes and updates. "
-        "We measure (a) consensus, (b) conviction, and (c) how much social signal "
-        "moved the tank — emergent behavior."
+        f"**How it works.** Inspired by Myrofish, this POC spawns "
+        f"`{len(PERSONAS)} personas × N agents` AI traders calling **Anthropic "
+        "(claude-haiku-4-5)** or **NVIDIA NIM (llama-3.3-70b)** in parallel. "
+        "Round 1: independent reactions to live price + news. Round 2: each agent "
+        "sees 3 neighbors' takes and updates. We measure (a) consensus, "
+        "(b) conviction, and (c) how much social signal moved the tank — "
+        "emergent behavior."
     )
